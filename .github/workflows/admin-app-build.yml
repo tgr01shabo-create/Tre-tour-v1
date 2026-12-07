@@ -1,0 +1,402 @@
+name: Build TRE Admin APK
+
+# Github repo te rakhben: .github/workflows/build-admin.yml
+# Repo PRIVATE rakhben. Settings > Secrets and variables > Actions e ei secret gula add korben:
+#   ADMIN_URL      = https://tretour.cu.ma/<ADMIN_PATH>/login   (apnar admin login page er full URL)
+#   KEYSTORE_B64   = (optional) apnar signing keystore er base64. Na dile prothombar auto toiri hobe
+#   KEYSTORE_PASS  = (optional) oi keystore er password
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create Android project files
+        run: |
+          mkdir -p app/src/main/java/com/tretour/admin app/src/main/res/{layout,values,xml,drawable}
+
+          cat > settings.gradle.kts <<'EOF_TT'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "TRE-ADMIN"
+          include(":app")
+          EOF_TT
+
+          cat > build.gradle.kts <<'EOF_TT'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_TT
+
+          cat > gradle.properties <<'EOF_TT'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF_TT
+
+          cat > app/build.gradle.kts <<'EOF_TT'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.tretour.admin"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.tretour.admin"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+                  val adminUrl = System.getenv("ADMIN_URL") ?: error("ADMIN_URL secret set kora hoyni")
+                  buildConfigField("String", "START_URL", "\"" + adminUrl + "\"")
+              }
+
+              buildFeatures { buildConfig = true }
+
+              signingConfigs {
+                  create("release") {
+                      storeFile = file("admin.jks")
+                      storePassword = System.getenv("KS_PASS")
+                      keyAlias = "tretouradmin"
+                      keyPassword = System.getenv("KS_PASS")
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      signingConfig = signingConfigs.getByName("release")
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
+          }
+          EOF_TT
+
+          cat > app/proguard-rules.pro <<'EOF_TT'
+          # no rules
+          EOF_TT
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF_TT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:roundIcon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:usesCleartextTraffic="false"
+                  android:theme="@style/Theme.TreAdmin">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_TT
+
+          cat > app/src/main/java/com/tretour/admin/MainActivity.kt <<'EOF_TT'
+          package com.tretour.admin
+
+          import android.annotation.SuppressLint
+          import android.content.ActivityNotFoundException
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.View
+          import android.view.WindowManager
+          import android.webkit.CookieManager
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceError
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.Button
+          import android.widget.ProgressBar
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var webView: WebView
+              private lateinit var swipe: SwipeRefreshLayout
+              private lateinit var progress: ProgressBar
+              private lateinit var offlineView: View
+              private var filePathCallback: ValueCallback<Array<Uri>>? = null
+              private val siteHost: String = Uri.parse(BuildConfig.START_URL).host ?: ""
+
+              private val fileChooser =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                      val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+                      filePathCallback?.onReceiveValue(uris)
+                      filePathCallback = null
+                  }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  // Admin app: screenshot / recent-apps preview e content dekha jabe na
+                  window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+                  setContentView(R.layout.activity_main)
+
+                  webView = findViewById(R.id.webView)
+                  swipe = findViewById(R.id.swipe)
+                  progress = findViewById(R.id.progress)
+                  offlineView = findViewById(R.id.offlineView)
+                  findViewById<Button>(R.id.retryButton).setOnClickListener { loadSite() }
+
+                  swipe.setColorSchemeColors(0xFF1A8CFF.toInt())
+                  swipe.setProgressBackgroundColorSchemeColor(0xFF0B0B0B.toInt())
+                  swipe.setOnChildScrollUpCallback { _, _ -> webView.scrollY > 0 }
+                  swipe.setOnRefreshListener { webView.reload() }
+
+                  with(webView.settings) {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      allowFileAccess = false
+                      allowContentAccess = true
+                      loadWithOverviewMode = true
+                      useWideViewPort = true
+                      mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                  }
+                  CookieManager.getInstance().setAcceptCookie(true)
+
+                  webView.webViewClient = object : WebViewClient() {
+                      override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                          val uri = request.url
+                          val scheme = uri.scheme ?: ""
+                          if ((scheme == "http" || scheme == "https") && uri.host == siteHost) return false
+                          try { startActivity(Intent(Intent.ACTION_VIEW, uri)) } catch (e: Exception) {}
+                          return true
+                      }
+                      override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                          progress.visibility = View.VISIBLE
+                      }
+                      override fun onPageFinished(view: WebView, url: String?) {
+                          progress.visibility = View.GONE
+                          swipe.isRefreshing = false
+                      }
+                      override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                          if (request.isForMainFrame) showOffline(true)
+                      }
+                  }
+
+                  webView.webChromeClient = object : WebChromeClient() {
+                      override fun onProgressChanged(view: WebView, newProgress: Int) {
+                          progress.progress = newProgress
+                      }
+                      override fun onShowFileChooser(
+                          webView: WebView,
+                          callback: ValueCallback<Array<Uri>>,
+                          params: FileChooserParams
+                      ): Boolean {
+                          filePathCallback?.onReceiveValue(null)
+                          filePathCallback = callback
+                          return try {
+                              fileChooser.launch(params.createIntent()); true
+                          } catch (e: ActivityNotFoundException) {
+                              filePathCallback = null; false
+                          }
+                      }
+                  }
+
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          if (webView.canGoBack()) webView.goBack() else finish()
+                      }
+                  })
+
+                  if (savedInstanceState != null) webView.restoreState(savedInstanceState) else loadSite()
+              }
+
+              private fun loadSite() {
+                  showOffline(false)
+                  webView.loadUrl(BuildConfig.START_URL)
+              }
+
+              private fun showOffline(show: Boolean) {
+                  offlineView.visibility = if (show) View.VISIBLE else View.GONE
+                  swipe.visibility = if (show) View.GONE else View.VISIBLE
+                  progress.visibility = View.GONE
+                  swipe.isRefreshing = false
+              }
+
+              override fun onSaveInstanceState(outState: Bundle) {
+                  super.onSaveInstanceState(outState)
+                  webView.saveState(outState)
+              }
+          }
+          EOF_TT
+
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF_TT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/bg_dark">
+
+              <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+                  android:id="@+id/swipe"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent">
+                  <WebView
+                      android:id="@+id/webView"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent" />
+              </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+              <ProgressBar
+                  android:id="@+id/progress"
+                  style="?android:attr/progressBarStyleHorizontal"
+                  android:layout_width="match_parent"
+                  android:layout_height="3dp"
+                  android:max="100"
+                  android:visibility="gone" />
+
+              <LinearLayout
+                  android:id="@+id/offlineView"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:gravity="center"
+                  android:orientation="vertical"
+                  android:padding="24dp"
+                  android:visibility="gone">
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="@string/offline"
+                      android:textColor="#FFFFFF"
+                      android:textSize="18sp" />
+                  <Button
+                      android:id="@+id/retryButton"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:text="@string/retry" />
+              </LinearLayout>
+          </FrameLayout>
+          EOF_TT
+
+          cat > app/src/main/res/values/strings.xml <<'EOF_TT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">TRE Admin</string>
+              <string name="offline">Internet connection nai</string>
+              <string name="retry">Abar chesta korun</string>
+          </resources>
+          EOF_TT
+
+          cat > app/src/main/res/values/colors.xml <<'EOF_TT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg_dark">#000000</color>
+          </resources>
+          EOF_TT
+
+          cat > app/src/main/res/values/themes.xml <<'EOF_TT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.TreAdmin" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="android:windowBackground">@color/bg_dark</item>
+                  <item name="android:statusBarColor">@color/bg_dark</item>
+                  <item name="android:navigationBarColor">@color/bg_dark</item>
+                  <item name="android:windowLightStatusBar">false</item>
+              </style>
+          </resources>
+          EOF_TT
+
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'EOF_TT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#0B0B0B" android:pathData="M0,0h108v108h-108z" />
+              <path android:fillColor="#1A8CFF" android:pathData="M54,24 L84,38 L84,60 C84,76 70,86 54,92 C38,86 24,76 24,60 L24,38 Z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M42,44 h24 v7 h-8.5 v24 h-7 v-24 h-8.5 z" />
+          </vector>
+          EOF_TT
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > app/admin.jks
+            echo "KS_PASS=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+          else
+            PASS=$(openssl rand -hex 12)
+            keytool -genkeypair -v -keystore app/admin.jks -alias tretouradmin -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$PASS" -keypass "$PASS" -dname "CN=TRE Admin"
+            echo "KS_PASS=$PASS" >> "$GITHUB_ENV"
+            mkdir -p keystore-out
+            cp app/admin.jks keystore-out/admin.jks
+            echo "$PASS" > keystore-out/password.txt
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build signed release APK
+        env:
+          ADMIN_URL: ${{ secrets.ADMIN_URL }}
+        run: gradle assembleRelease --no-daemon
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/release/app-release.apk TRE-ADMIN.apk
+
+      # Admin URL APK er bhetore thake, tai public Release banano hoyni; shudhu private artifact
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TRE-ADMIN-APK
+          path: TRE-ADMIN.apk
+
+      - name: Upload generated keystore (save it!)
+        if: ${{ hashFiles('keystore-out/admin.jks') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: KEYSTORE-SAVE-THIS
+          path: keystore-out/
